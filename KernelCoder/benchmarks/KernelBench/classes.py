@@ -22,6 +22,20 @@ class KernelBenchEvaluationResult(EvaluationResult):
     metadata: dict
     runtime: float = -1.0
     runtime_stats: dict = field(default_factory=list)
+    rule_satisfaction: str = None
+
+    def __gt__(self, other):
+        if isinstance(other, KernelBenchEvaluationResult):
+            if self.correctness and not other.correctness:
+                return True
+            elif not self.correctness and other.correctness:
+                return False
+            elif self.runtime != -1.0 and other.runtime != -1.0:
+                return self.runtime < other.runtime
+            else:
+                return False
+        return False
+
 
 
 @dataclass
@@ -56,6 +70,7 @@ def add_to_eval_results_file(evaluation: KernelBenchEvaluationResult, eval_file_
         "metadata": evaluation.metadata,
         "runtime": getattr(evaluation, "runtime", -1.0),
         "runtime_stats": getattr(evaluation, "runtime_stats", {}),
+        "rule_satisfaction": getattr(evaluation, "rule_satisfaction", None),
     }
 
     # replace if exists
@@ -89,7 +104,7 @@ class KernelBenchTraces(Traces):
             with open(eval_file, "r") as f:
                 eval_results = json.load(f)
             for eval_result in eval_results:
-                self.add_evaluation(KernelBenchEvaluationResult(evaluation_id=eval_result["evaluation_id"], task_id=eval_result["task_id"], solution_id=eval_result["solution_id"], compiled=eval_result["compiled"], correctness=eval_result["correctness"], metadata=eval_result["metadata"], runtime=eval_result["runtime"], runtime_stats=eval_result["runtime_stats"]))
+                self.add_evaluation(KernelBenchEvaluationResult(evaluation_id=eval_result["evaluation_id"], task_id=eval_result["task_id"], solution_id=eval_result["solution_id"], compiled=eval_result["compiled"], correctness=eval_result["correctness"], metadata=eval_result["metadata"], runtime=eval_result["runtime"], runtime_stats=eval_result["runtime_stats"], rule_satisfaction=eval_result["rule_satisfaction"]))
     
     def add_solution(self, solution: KernelBenchSolution):
         super().add_solution(solution)

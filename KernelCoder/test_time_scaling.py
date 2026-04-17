@@ -8,20 +8,16 @@ Implements basic test-time scaling approaches
 
 import yaml
 import os
-import torch
+import json
 import multiprocessing as mp
 from multiprocessing.dummy import Pool as ThreadPool
-from datasets import load_dataset
-import wandb
 from llm_utils import create_llm_client, setup_logging
 import sys
 import logging
-from typing import List
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
-setup_logging(level="WARNING", log_file="usage.log")
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXTERNAL = os.path.join(REPO_ROOT, "external")
@@ -39,7 +35,7 @@ from KernelBench.src.dataset import construct_kernelbench_dataset, fetch_ref_arc
 # Local imports
 from KernelCoder.benchmarks.benchmark import Task, Traces
 from configs import parse_test_time_scaling_args 
-from benchmarks import get_benchmark
+from benchmarks import get_benchmark, get_dataset, get_trace_cls
 
 
 def _batched_generate(config, benchmark, traces, items, llm_client):
@@ -47,28 +43,40 @@ def _batched_generate(config, benchmark, traces, items, llm_client):
     Generate solutions in parallel for a batch of (task, solution_name) pairs.
     items: List[Tuple[Task, str]]
     """
+    logger.info(f"Generating solutions in parallel for {len(items)} tasks")
     # Prepare prompts
+    sol_names = [sol_name for _, sol_name, _ in items]
     prompts = [prompt for _, _, prompt in items]
 
     # Parallel LLM calls (I/O-bound -> threads are fine and avoid pickling issues)
-    def _infer(prompt: str):
+    def _infer(item):
+        sol_name, prompt = item
         try:
-            response = llm_client.text_completion(prompt)["choices"][0]["text"]
+            response_path = os.path.join(benchmark.run_dir, sol_name + "_response.txt")
+            if not os.path.exists(response_path):
+                response = llm_client.text_completion(prompt, tag="kernel_generation")
+                if response["choices"][0]["text"] is None:
+                    print(response)
+                response = response["choices"][0]["text"]
+                with open(response_path, "w") as f:
+                    f.write(response if response is not None else "Failed to generate response")
+            else:
+                logger.info(f"Solution {sol_name} already exists, skipping generation")
+                response = open(response_path, "r").read()
             return response
         except Exception as e:
             logger.error(f"Error generating solution: {e}")
             return None
 
-    num_workers = getattr(config, "request_workers", None) or min(32, len(prompts) or 1)
+    num_workers = getattr(config, "request_workers", None) or min(8, len(prompts) or 1)
     with ThreadPool(num_workers) as pool:
-        responses = pool.map(_infer, prompts)
+        responses = pool.map(_infer, zip(sol_names, prompts))
 
     # Parse and add to traces
     for (task, sol_name, prompt), response in zip(items, responses):
-        with open(os.path.join(benchmark.run_dir, f"{sol_name}_response.txt"), "w") as f:
-            f.write(response if response is not None else "Failed to generate response")
-        solution = benchmark.parse_solution(task.task_id, sol_name, response)
-        traces.add_solution(solution)
+        solution = benchmark.parse_solution(task, sol_name, response)
+        if solution is not None:
+            traces.add_solution(solution)
 
 
 def base(config, benchmark, dataset, trace_cls, llm_client):
@@ -77,11 +85,20 @@ def base(config, benchmark, dataset, trace_cls, llm_client):
     """
     traces = trace_cls(dataset, benchmark.run_dir)
     # Batched single-sample generation for each task
+    if config.rules_file is not None:
+        rules = json.load(open(config.rules_file))
+        context = "Consider the following rules when generating the kernel:\n" + "\n".join(rules)
+    else:
+        context = None
+
     items = []
     for task in dataset:
         sol_name = f"{task.task_id}_solution_0"
         if not traces.check_for_solution(sol_name):
-            items.append((task, sol_name, benchmark.get_prompt(task)))
+            prompt = benchmark.get_prompt(task, context=context)
+            with open(os.path.join(benchmark.run_dir, f"{sol_name}_prompt.txt"), "w") as f:
+                f.write(prompt)
+            items.append((task, sol_name, prompt))
 
     if items:
         _batched_generate(config, benchmark, traces, items, llm_client)
@@ -97,18 +114,28 @@ def best_of_n(config, benchmark, dataset, trace_cls, llm_client):
     """
     traces = trace_cls(dataset, benchmark.run_dir)
     
+    if config.rules_file is not None:
+        rules = json.load(open(config.rules_file))
+        context = "Consider the following rules when generating the kernel:\n" + "\n".join(rules)
+    else:
+        context = None
+
     # Build batch of generation items across all tasks and samples
-    items = []
-    for task in dataset:
-        for sample_id in range(config.num_parallel):
+    for sample_id in range(config.num_parallel):
+        items = []
+        for task in dataset:
             sol_name = f"{task.task_id}_solution_{sample_id}"
             if not traces.check_for_solution(sol_name):
-                items.append((task, sol_name, benchmark.get_prompt(task)))
+                prompt = benchmark.get_prompt(task, context=context)
+                with open(os.path.join(benchmark.run_dir, f"{sol_name}_prompt.txt"), "w") as f:
+                    f.write(prompt)
+                items.append((task, sol_name, prompt))
 
-    if items:
-        _batched_generate(config, benchmark, traces, items, llm_client)
+        if items:
+            _batched_generate(config, benchmark, traces, items, llm_client)
 
-    traces = benchmark.evaluate_solution(traces)
+        traces = benchmark.evaluate_solution(traces)
+
     metrics = benchmark.analyze(traces)
 
 
@@ -116,6 +143,12 @@ def iterative_refinement(config, benchmark, dataset, trace_cls, llm_client):
     """
     Iterative refinement approach using the new Benchmark API.
     """
+
+    if config.rules_file is not None:
+        rules = json.load(open(config.rules_file))
+        context = "Consider the following rules when generating the kernel:\n" + "\n".join(rules)
+    else:
+        context = None
 
     traces = trace_cls(dataset, benchmark.run_dir)
     num_iterations = config.num_iterations
@@ -127,7 +160,9 @@ def iterative_refinement(config, benchmark, dataset, trace_cls, llm_client):
             for sample_id in range(config.num_parallel):
                 sol_name = f"{task.task_id}_solution_{sample_id + iteration * config.num_parallel}"
                 if not traces.check_for_solution(sol_name):
-                    prompt = benchmark.get_prompt(task) if iteration == 0 else benchmark.get_refinement_prompt(task, traces)
+                    prompt = benchmark.get_prompt(task, context=context) if iteration == 0 else benchmark.get_refinement_prompt(task, traces, context=context)
+                    with open(os.path.join(benchmark.run_dir, f"{sol_name}_prompt.txt"), "w") as f:
+                        f.write(prompt)
                     items.append((task, sol_name, prompt))
 
         if items:
@@ -176,7 +211,14 @@ if __name__ == "__main__":
                                    default_temperature=config.temperature,
                                    default_max_tokens=config.max_tokens)
     
-    benchmark, train_dataset, eval_dataset, trace_cls = get_benchmark(config, run_dir, llm_client)
+    benchmark = get_benchmark(config, run_dir, llm_client)
+    if config.level == 0:
+        dataset = get_dataset(config, eval=True)
+    else:
+        dataset = get_dataset(config, eval=True, level=config.level)
+    
+    trace_cls = get_trace_cls(config)
 
-    test_time_scaling(config, run_dir, benchmark, eval_dataset, trace_cls, llm_client)
+    test_time_scaling(config, run_dir, benchmark, dataset, trace_cls, llm_client)
+    llm_client.save_usage_data()
 
